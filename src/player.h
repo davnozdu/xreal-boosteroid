@@ -18,6 +18,7 @@ void player_configure_env(void);
 int player_start(struct player *p);
 int player_write(struct player *p, const void *data, size_t size);
 int player_restart(struct player *p);
+bool player_exited(struct player *p);
 int player_finish(struct player *p, int abort_playback);
 int player_replay(void);
 void player_pause_dp(struct player *p);

@@ -10,6 +10,8 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
@@ -34,6 +36,17 @@ static volatile int g_stopping = 0;
 static void on_signal(int sig) {
     (void)sig;
     g_stopping = 1;
+}
+
+/* Non-blocking ALT button (code 431) check on the glasses before MiniPlay starts,
+ * so pressing ALT while waiting for the phone/queue immediately returns to the launcher menu. */
+static bool glasses_alt_pressed(int evfd) {
+    if (evfd < 0) return false;
+    struct input_event ev;
+    while (read(evfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        if (ev.type == EV_KEY && ev.code == 431 && ev.value == 1) return true;
+    }
+    return false;
 }
 
 static uint64_t now_ms(void) {
@@ -90,11 +103,22 @@ static int sync_from_phone(struct bstr_api *api, const char *phone_ip, bool wait
     snprintf(base, sizeof(base), "http://%s:%d", phone_ip, PHONE_CONTROL_PORT);
     fprintf(stderr, "[phone] Connecting to XREAL Boosteroid app at %s...\n", base);
 
+    int evfd = wait_for_game ? open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+    /* Drain any button events left over from selecting Boosteroid in the launcher. */
+    if (evfd >= 0) {
+        struct input_event drain;
+        while (read(evfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+    }
+
     uint64_t deadline = now_ms() + (wait_for_game ? 180000ULL : 10000ULL);
     while (!g_stopping && now_ms() < deadline) {
+        if (glasses_alt_pressed(evfd)) {
+            g_stopping = 1;
+            break;
+        }
         struct http_response r;
         if (http_request("GET", base, wait_for_game ? "/launch" : "/sync",
-                         NULL, NULL, true, 4000, &r) == 0) {
+                         NULL, NULL, true, 1500, &r) == 0) {
             if (r.status == 200 && r.body) {
                 char acc[1024] = {0};
                 if (json_get_string(r.body, "access_token", acc, sizeof(acc))) {
@@ -119,14 +143,22 @@ static int sync_from_phone(struct bstr_api *api, const char *phone_ip, bool wait
                 }
                 http_response_free(&r);
                 if (!wait_for_game || (cfg && cfg->app_id > 0 && api->store.access_token[0])) {
+                    if (evfd >= 0) close(evfd);
                     return 0;
                 }
             } else {
                 http_response_free(&r);
             }
         }
-        usleep(500000);
+        for (int i = 0; i < 10 && !g_stopping; i++) {
+            if (glasses_alt_pressed(evfd)) {
+                g_stopping = 1;
+                break;
+            }
+            usleep(50000);
+        }
     }
+    if (evfd >= 0) close(evfd);
     return -1;
 }
 
@@ -259,8 +291,15 @@ static void handle_video_au(struct stream_ctx *s, const uint8_t *au, size_t len)
     }
 
     if (player_write(&s->player, f.data, f.len) != 0) {
-        s->restart_video = true;
-        request_keyframe(s);
+        /* If MiniPlay closed (user exited on the glasses), stop the stream and return to menu. */
+        usleep(20000);
+        if (player_exited(&s->player)) {
+            fprintf(stderr, "[stream] MiniPlay exited by user; returning to launcher menu\n");
+            atomic_store(&s->quit, true);
+        } else {
+            s->restart_video = true;
+            request_keyframe(s);
+        }
     } else {
         s->stat_frames++;
         s->stat_bytes += f.len;
@@ -288,6 +327,11 @@ static void *video_loop(void *arg) {
     uint64_t last_ka = now_ms();
 
     while (!g_stopping && !atomic_load(&s->quit)) {
+        if (s->player_started && player_exited(&s->player)) {
+            fprintf(stderr, "[stream] MiniPlay exited; returning to launcher menu\n");
+            atomic_store(&s->quit, true);
+            break;
+        }
         ssize_t n = recv(s->video_sock, pkt, sizeof(pkt), 0);
         if (n > 0) {
             uint8_t *au = NULL;
@@ -391,10 +435,50 @@ static void handle_ws_msg(struct stream_ctx *s, const char *msg) {
     }
 }
 
+struct alt_watch {
+    atomic_bool stop;
+    pthread_t th;
+    bool started;
+};
+
+static void *alt_watch_fn(void *arg) {
+    struct alt_watch *w = arg;
+    int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct input_event ev;
+    while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
+    while (!atomic_load(&w->stop) && !g_stopping) {
+        if (glasses_alt_pressed(fd)) {
+            g_stopping = 1;
+            break;
+        }
+        usleep(40000);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void alt_watch_start(struct alt_watch *w) {
+    memset(w, 0, sizeof(*w));
+    if (pthread_create(&w->th, NULL, alt_watch_fn, w) == 0) w->started = true;
+}
+
+static void alt_watch_stop(struct alt_watch *w) {
+    if (!w || !w->started) return;
+    atomic_store(&w->stop, true);
+    pthread_join(w->th, NULL);
+    w->started = false;
+}
+
 static int run_play(struct bstr_api *api, int app_id, int width, int height, int fps,
                     int bitrate_kbps, bool audio_on, int pad_port, const char *phone_ip) {
+    struct alt_watch aw;
+    alt_watch_start(&aw);
     struct bstr_stream_info info;
-    if (api_start_session(api, app_id, &g_stopping, &info) != 0) return 1;
+    if (api_start_session(api, app_id, &g_stopping, &info) != 0) {
+        alt_watch_stop(&aw);
+        return g_stopping ? 0 : 1;
+    }
 
     struct stream_ctx s = {0};
     s.player.video = -1;
@@ -421,14 +505,17 @@ static int run_play(struct bstr_api *api, int app_id, int width, int height, int
             info.gateway_host, info.gateway_port, width, height, fps);
 
     if (ws_connect(&s.ws, info.gateway_host, info.gateway_port, path, true, api->insecure, 12000) != 0) {
+        alt_watch_stop(&aw);
         fputs("[stream] Gateway WebSocket connect failed.\n", stderr);
         api_stop_session(api, info.session_id);
         input_close(&s.input);
         audio_close(&s.audio);
         annexb_free(&s.annexb);
         fec_free(&s.fec);
-        return 1;
+        return g_stopping ? 0 : 1;
     }
+    /* Release /dev/input/event0 before MiniPlay grabs it for live playback. */
+    alt_watch_stop(&aw);
 
     uint64_t last_ping = 0, last_reg = 0;
     char ws_msg[4096];
@@ -531,6 +618,7 @@ int main(int argc, char **argv) {
         struct launch_cfg cfg = {.app_id = api.store.last_app_id, .width = 1920, .height = 1080,
                                  .fps = 60, .bitrate_kbps = 0, .audio_on = true};
         if (sync_from_phone(&api, phone_ip, true, &cfg) != 0) {
+            if (g_stopping) return 0;
             if (api.store.access_token[0] && api.store.last_app_id > 0) {
                 fprintf(stderr, "[phone] Phone app not responding; launching last game %d\n",
                         api.store.last_app_id);

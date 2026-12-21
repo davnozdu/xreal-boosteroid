@@ -142,6 +142,22 @@ done:
     return res > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+bool player_exited(struct player *p) {
+    if (!p || p->pid <= 0) return false;
+    int status = 0;
+    pid_t res = waitpid(p->pid, &status, WNOHANG);
+    if (res == p->pid || (res < 0 && errno == ECHILD)) {
+        p->pid = 0;
+        if (p->video >= 0) {
+            close(p->video);
+            p->video = -1;
+        }
+        release_keys(p);
+        return true;
+    }
+    return false;
+}
+
 int player_finish(struct player *p, int abort_playback) {
     int rc = finish_decoder(p, abort_playback);
     release_keys(p);
