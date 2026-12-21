@@ -1,0 +1,76 @@
+name: build-arm64
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig and host test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libmbedtls-dev libopus-dev autoconf automake libtool pkg-config
+          curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz -o /tmp/zig.tar.xz
+          tar -C /tmp -xf /tmp/zig.tar.xz
+          echo "/tmp/zig-linux-x86_64-0.14.0" >> "$GITHUB_PATH"
+
+      - name: Run host unit tests
+        run: |
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Isrc \
+            tests/test_core.c src/json.c src/fec.c src/annexb.c src/ws.c src/tls.c src/input.c \
+            -lmbedtls -lmbedx509 -lmbedcrypto -lpthread -lm -o /tmp/test_core
+          /tmp/test_core
+
+      - name: Fetch Alpine 3.22 aarch64 mbedTLS static libraries
+        run: |
+          chmod +x fetch-deps.sh build.sh
+          ./fetch-deps.sh
+
+      - name: Build static fixed-point libopus (aarch64-linux-musl)
+        run: |
+          mkdir -p .deps/opus-src .deps/opus
+          curl -fsSL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz -o .deps/opus-1.5.2.tar.gz
+          echo "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1  .deps/opus-1.5.2.tar.gz" | sha256sum -c -
+          tar -xzf .deps/opus-1.5.2.tar.gz -C .deps/opus-src --strip-components=1
+          cd .deps/opus-src
+          CC="zig cc -target aarch64-linux-musl -mcpu=cortex_a53 -O2" \
+          AR="zig ar" \
+          RANLIB="zig ranlib" \
+          ./configure --host=aarch64-linux-musl \
+            --prefix="$GITHUB_WORKSPACE/.deps/opus" \
+            --enable-static --disable-shared --enable-fixed-point \
+            --disable-doc --disable-extra-programs --disable-rtcd
+          make -j"$(nproc)"
+          make install
+
+      - name: Build xreal-boosteroid (static ARM64 musl + mbedTLS + Opus)
+        run: |
+          ./build.sh
+          file dist/xreal-boosteroid
+          cp device/app.conf dist/app.conf
+          (cd dist && sha256sum xreal-boosteroid app.conf > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xreal-boosteroid-arm64
+          path: dist/
+
+      - name: Publish release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" dist/xreal-boosteroid dist/app.conf dist/SHA256SUMS.txt \
+            --title "xreal-boosteroid $TAG" \
+            --notes "Static ARM64 musl Boosteroid client for XREAL One Pro (1080p60 hardware H.264 + Opus audio)."
