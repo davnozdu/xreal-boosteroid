@@ -43,7 +43,6 @@ public final class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final BoosteroidCloud cloud = new BoosteroidCloud();
-    private GlassesBridge bridge;
     private List<BoosteroidCloud.Game> games = new ArrayList<>();
 
     private int selectedAppId;
@@ -75,7 +74,7 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(0xff111420);
         loadPrefs();
         buildUi();
-        startBridge();
+        BridgeService.ensureStarted(this);
         refreshUi();
         if (cloud.isLoggedIn()) loadGamesAsync(null);
     }
@@ -83,6 +82,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        BridgeService.ensureStarted(this);
         ui.post(ticker);
     }
 
@@ -90,12 +90,6 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         ui.removeCallbacks(ticker);
         super.onStop();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (bridge != null) bridge.close();
-        super.onDestroy();
     }
 
     private SharedPreferences prefs() { return getSharedPreferences(PREFS, MODE_PRIVATE); }
@@ -125,34 +119,6 @@ public final class MainActivity extends Activity {
                 .putString("email", cloud.session.email)
                 .putString("nickname", cloud.session.nickname)
                 .apply();
-    }
-
-    private void startBridge() {
-        bridge = new GlassesBridge(isLaunch -> {
-            SharedPreferences p = prefs();
-            boolean fullHd = p.getBoolean("res_1080", true);
-            boolean fps60 = p.getBoolean("fps_60", true);
-            boolean audioOn = p.getBoolean("audio_on", true);
-            int bitrateKbps = p.getInt("bitrate_mbps", 0) * 1000;
-            return Json.stringify(Json.obj(
-                    "access_token", cloud.session.accessToken,
-                    "refresh_token", cloud.session.refreshToken,
-                    "user_data", cloud.session.userData,
-                    "device_id", cloud.session.deviceId,
-                    "user_id", cloud.session.userId,
-                    "email", cloud.session.email,
-                    "app_id", selectedAppId,
-                    "width", fullHd ? 1920 : 1280,
-                    "height", fullHd ? 1080 : 720,
-                    "fps", fps60 ? 60 : 30,
-                    "bitrate", bitrateKbps,
-                    "audio", audioOn ? 1 : 0));
-        });
-        try {
-            bridge.start();
-        } catch (IOException e) {
-            Toast.makeText(this, "Не удалось открыть порт моста: " + e.getMessage(), Toast.LENGTH_LONG).show();
-        }
     }
 
     // ---- UI ----
@@ -361,11 +327,15 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshBridgeStatus() {
-        if (bridge == null) return;
-        boolean padLinked = bridge.isGlassesGamepadLinked();
-        String syncStr = bridge.lastSyncMs() > 0 ? "токены переданы очкам" : "ожидание очков (:27196)";
+        GlassesBridge b = BridgeService.bridge();
+        if (b == null) {
+            bridgeTv.setText("Мост запускается…");
+            return;
+        }
+        boolean padLinked = b.isGlassesGamepadLinked();
+        String syncStr = b.lastSyncMs() > 0 ? "токены переданы очкам" : "ожидание очков (:27196)";
         bridgeTv.setText(String.format(Locale.ROOT, "Мост: %s · Геймпад: %s (%d пак.)",
-                syncStr, padLinked ? "подключён к очкам" : "ожидание игры", bridge.packetsSent()));
+                syncStr, padLinked ? "подключён к очкам" : "ожидание игры", b.packetsSent()));
     }
 
     // ---- Auth ----
@@ -512,7 +482,8 @@ public final class MainActivity extends Activity {
     }
 
     private void flushGamepad() {
-        if (bridge != null) bridge.sendGamepad(buttonsMask, lx, ly, rx, ry, l2, r2, hat);
+        GlassesBridge b = BridgeService.bridge();
+        if (b != null) b.sendGamepad(buttonsMask, lx, ly, rx, ry, l2, r2, hat);
     }
 
     private static int clampStick(float v) {
@@ -564,7 +535,8 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (bridge != null && bridge.isGlassesGamepadLinked() && isPad(event.getSource())) {
+        GlassesBridge b = BridgeService.bridge();
+        if (b != null && b.isGlassesGamepadLinked() && isPad(event.getSource())) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
             int kc = event.getKeyCode();
             if (kc == KeyEvent.KEYCODE_DPAD_UP) { dpadUp = down; updateHat(); return true; }
@@ -586,7 +558,8 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        if (bridge != null && bridge.isGlassesGamepadLinked()
+        GlassesBridge b = BridgeService.bridge();
+        if (b != null && b.isGlassesGamepadLinked()
                 && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                 && event.getAction() == MotionEvent.ACTION_MOVE) {
             lx = clampStick(event.getAxisValue(MotionEvent.AXIS_X));
