@@ -3,10 +3,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Linux joystick API struct (matches <linux/joystick.h> without requiring kernel headers on macOS). */
@@ -19,6 +21,12 @@ struct js_event_raw {
 
 enum { JS_EVENT_BUTTON_ = 0x01, JS_EVENT_AXIS_ = 0x02 };
 enum { AXIS_DELTA = 1100, STICK_DEADZONE = 2600 };
+
+static uint64_t input_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 static int16_t clamp_stick(int32_t v) {
     if (v < -32767) v = -32767;
@@ -35,10 +43,29 @@ static uint32_t read_le32u(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-void input_init(struct input_ctx *in, int udp_port) {
+static int open_phone_udp(const char *host, int port) {
+    if (!host || !*host || port <= 0) return -1;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM};
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%d", port);
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, pstr, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, res->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, res->ai_protocol);
+    if (fd >= 0) {
+        if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+void input_init(struct input_ctx *in, int udp_port, const char *phone_host) {
     memset(in, 0, sizeof(*in));
     in->js_fd = -1;
     in->udp_fd = -1;
+    in->phone_udp_fd = -1;
     in->cur.l2 = in->cur.r2 = -32767;
     in->prev.l2 = in->prev.r2 = -32767;
 
@@ -59,9 +86,18 @@ void input_init(struct input_ctx *in, int udp_port) {
             };
             if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
                 in->udp_fd = fd;
-                fprintf(stderr, "[input] UDP gamepad bridge listening on :%d\n", udp_port);
+                fprintf(stderr, "[input] UDP gamepad listener on :%d\n", udp_port);
             } else {
                 close(fd);
+            }
+        }
+        if (phone_host && *phone_host) {
+            in->phone_udp_fd = open_phone_udp(phone_host, udp_port);
+            if (in->phone_udp_fd >= 0) {
+                const char hello[] = "XPADHELLO";
+                (void)send(in->phone_udp_fd, hello, sizeof(hello) - 1, 0);
+                in->last_hello_ms = input_now_ms();
+                fprintf(stderr, "[input] Phone XPAD bridge -> %s:%d\n", phone_host, udp_port);
             }
         }
     }
@@ -71,10 +107,11 @@ void input_close(struct input_ctx *in) {
     if (!in) return;
     if (in->js_fd >= 0) { close(in->js_fd); in->js_fd = -1; }
     if (in->udp_fd >= 0) { close(in->udp_fd); in->udp_fd = -1; }
+    if (in->phone_udp_fd >= 0) { close(in->phone_udp_fd); in->phone_udp_fd = -1; }
 }
 
 bool input_parse_xpad(const uint8_t *pkt, size_t len, struct pad_state *out) {
-    /* 20-byte XPAD packet: "XPAD"(4) + buttons(u32 LE) + lx,ly,rx,ry,l2,r2(6*i16 LE) + hat(u8) + pad(u8) */
+    /* 21-byte XPAD packet: "XPAD"(4) + buttons(u32 LE) + lx,ly,rx,ry,l2,r2(6*i16 LE) + hat(u8) */
     if (!pkt || len < 20 || memcmp(pkt, "XPAD", 4) != 0) return false;
     out->buttons = read_le32u(pkt + 4);
     out->lx = clamp_stick(read_le16s(pkt + 8));
@@ -121,13 +158,13 @@ static void handle_js_event(struct input_ctx *in, const struct js_event_raw *ev)
                 else in->cur.buttons &= ~(1U << PAD_BTN_R2);
                 in->dirty = true;
                 break;
-            case 6: /* D-pad X */
+            case 6:
                 in->cur.hat &= ~(uint8_t)(2 | 8);
                 if (ev->value < -16000) in->cur.hat |= 8;
                 else if (ev->value > 16000) in->cur.hat |= 2;
                 in->dirty = true;
                 break;
-            case 7: /* D-pad Y */
+            case 7:
                 in->cur.hat &= ~(uint8_t)(1 | 4);
                 if (ev->value < -16000) in->cur.hat |= 1;
                 else if (ev->value > 16000) in->cur.hat |= 4;
@@ -136,6 +173,23 @@ static void handle_js_event(struct input_ctx *in, const struct js_event_raw *ev)
             default: break;
         }
     }
+}
+
+static bool drain_udp(int fd, struct input_ctx *in) {
+    if (fd < 0) return false;
+    bool changed = false;
+    uint8_t pkt[64];
+    for (;;) {
+        ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
+        if (n <= 0) break;
+        struct pad_state st = {0};
+        if (input_parse_xpad(pkt, (size_t)n, &st)) {
+            in->cur = st;
+            in->dirty = true;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 bool input_poll(struct input_ctx *in) {
@@ -149,18 +203,15 @@ bool input_poll(struct input_ctx *in) {
             changed = true;
         }
     }
+    if (drain_udp(in->udp_fd, in)) changed = true;
+    if (drain_udp(in->phone_udp_fd, in)) changed = true;
 
-    if (in->udp_fd >= 0) {
-        uint8_t pkt[64];
-        for (;;) {
-            ssize_t n = recv(in->udp_fd, pkt, sizeof(pkt), 0);
-            if (n <= 0) break;
-            struct pad_state st = {0};
-            if (input_parse_xpad(pkt, (size_t)n, &st)) {
-                in->cur = st;
-                in->dirty = true;
-                changed = true;
-            }
+    if (in->phone_udp_fd >= 0) {
+        uint64_t now = input_now_ms();
+        if (now - in->last_hello_ms >= 2000) {
+            const char hello[] = "XPADHELLO";
+            (void)send(in->phone_udp_fd, hello, sizeof(hello) - 1, 0);
+            in->last_hello_ms = now;
         }
     }
     return changed || in->dirty || !in->initialized;

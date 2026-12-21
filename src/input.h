@@ -24,20 +24,23 @@ struct pad_state {
 struct input_ctx {
     int js_fd;
     int udp_fd;
+    int phone_udp_fd; /* outbound connected UDP to phone:27195 (works through xbulk tunnel!) */
+    uint64_t last_hello_ms;
     struct pad_state cur;
     struct pad_state prev;
     bool initialized;
     bool dirty;
 };
 
-/* Opens local /dev/input/js0 (if present) and UDP gamepad receiver on udp_port (0 to disable). */
-void input_init(struct input_ctx *in, int udp_port);
+/* Opens local /dev/input/js0, inbound UDP listener on udp_port, and optional outbound
+ * UDP punch to phone_host:udp_port so phone Bluetooth gamepad works through xbulk tunnel. */
+void input_init(struct input_ctx *in, int udp_port, const char *phone_host);
 void input_close(struct input_ctx *in);
 
-/* Polls local joystick and UDP bridge packets, updating in->cur. Returns true if state updated. */
+/* Polls local joystick, inbound UDP, and phone XPAD UDP stream. Returns true if state updated. */
 bool input_poll(struct input_ctx *in);
 
-/* Parses 20-byte XPAD binary UDP packet into out. Returns true if valid. */
+/* Parses 21-byte XPAD binary UDP packet into out. Returns true if valid. */
 bool input_parse_xpad(const uint8_t *pkt, size_t len, struct pad_state *out);
 
 /* Emits changed Boosteroid JSON controller messages via callback (or ws_send_text). */

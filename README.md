@@ -1,66 +1,58 @@
 # xreal-boosteroid
 
-Сверхлёгкий нативный C-клиент **Boosteroid** для очков **XREAL One Pro** (Artosyn AR9411, 4× Cortex-A53, Linux 4.9.38 aarch64, 244 МБ RAM).
+Сверхлёгкий нативный C-клиент **Boosteroid** для очков **XREAL One Pro** (Artosyn AR9411, 4× Cortex-A53, Linux 4.9.38 aarch64, 244 МБ RAM) + лёгкий Android-компаньон для авторизации, выбора игры и проброса Bluetooth/USB-геймпада через туннель `xreal-xbulk`.
 
-Собирается в **один статический AArch64 musl-бинарник** (~1 МБ против 128 МБ официального x86-64 Qt-клиента), работает прямо на очках без X11/Wayland/WebRTC и отдаёт аппаратный **H.264 1080p60** напрямую в `xreal_miniplay --game`.
+Собирается в **один статический AArch64 musl-бинарник** (~1 МБ против 128 МБ официального x86-64 Qt-клиента) и **APK без Gradle** (~45 КБ). Всё видео 1080p60 декодируется аппаратно на самих очках через `xreal_miniplay --game`; телефон видео не трогает и почти не расходует батарею.
 
 ## Как устроен
 
-* **Транспорт (без WebRTC):** нативный протокол Boosteroid — HTTPS/WSS сигналинг (через `mbedTLS` со встроенными корневыми сертификатами) + два UDP-канала:
-  * **Видео:** 1420-байтные UDP-пакеты → восстановление потерь Reed-Solomon FEC над GF(2⁸) → расшифровка AES-CBC → сборка H.264 Annex B + завершающий AUD → `socketpair` → `xreal_miniplay --game` (аппаратный VDEC 1080p60, пауза/возврат DP, сброс P-кадров при перегрузке сокета и автоперезапуск при смене SPS).
-  * **Звук:** RTP (PT=97) Opus 48 кГц стерео → статический fixed-point `libopus` → s32le PCM прямо в `/tmp/xreal-audiod.sock` (можно отключить ключом `--no-audio`).
-  * **Геймпад:** поддерживает как локальный `/dev/input/js0` (USB-OTG), так и лёгкий UDP-мост с телефона/ПК на порт `27195` (21-байтный пакет `XPAD`).
-* **Сеть:** работает через `xreal-xbulk` («Internet via Tunnel» / `xtun0`) или USB-сеть очков.
+* **На очках (`xreal-boosteroid`):**
+  * **Сигналинг (без WebRTC):** нативный протокол Boosteroid HTTPS/WSS через `mbedTLS` со встроенными корневыми сертификатами.
+  * **Видео 1080p60 H.264:** 1420-байтные UDP-пакеты → восстановление потерь Reed-Solomon FEC над GF(2⁸) → расшифровка AES-CBC (аппаратный ARMv8 AES) → H.264 Annex B + завершающий AUD → `socketpair` → `xreal_miniplay --game` (аппаратный VDEC, пауза/возврат DP, сброс P-кадров при перегрузке и автоперезапуск при смене SPS).
+  * **Звук:** RTP (PT=97) Opus 48 кГц стерео → статический fixed-point `libopus` → s32le PCM в `/tmp/xreal-audiod.sock` (отключается ключом `--no-audio`).
+  * **Синхронизация и геймпад:** при запуске в режиме `companion` очки сами забирают токены, выбранную игру и настройки с телефона (`TCP :27196` по `xbulk`, IP телефона определяется автоматически из `/tmp/xbulk.lan`) и отправляют UDP-приветствие `"XPADHELLO"` на `:27195`, чтобы телефон слал 21-байтные пакеты `XPAD` с Bluetooth/USB-геймпада. Также поддерживается локальный `/dev/input/js0`.
+* **На телефоне (`android/` → `xreal-boosteroid-phone.apk`):**
+  * Вход в аккаунт Boosteroid в 1 клик через браузер (QR-ссылка) или Email/пароль.
+  * Библиотека и поиск игр, настройки (1080p/720p, 60/30 fps, звук Opus, битрейт), режим приглушённого экрана.
+  * Локальный мост `TCP :27196` (`/sync`, `/launch`) и `UDP :27195` (`XPAD`) для очков.
 
-## Установка на очки
+## Установка
 
-Скачайте `xreal-boosteroid` и `app.conf` из артефакта GitHub Actions / Releases:
+Скачайте `xreal-boosteroid`, `app.conf` и `xreal-boosteroid-phone.apk` из GitHub Actions / Releases:
 
 ```sh
-install -m 755 xreal-boosteroid /usrdata/opt/bin/xreal-boosteroid
-mkdir -p /usrdata/opt/packages/boosteroid
-cp app.conf /usrdata/opt/packages/boosteroid/app.conf
+# На телефон (Android):
+adb install -r xreal-boosteroid-phone.apk
+
+# На очки (XREAL One Pro, через SSH без scp):
+cat xreal-boosteroid | ssh root@glasses 'cat > /usrdata/opt/bin/xreal-boosteroid.tmp && chmod 755 /usrdata/opt/bin/xreal-boosteroid.tmp && mv /usrdata/opt/bin/xreal-boosteroid.tmp /usrdata/opt/bin/xreal-boosteroid'
+cat app.conf | ssh root@glasses 'mkdir -p /usrdata/opt/packages/boosteroid && cat > /usrdata/opt/packages/boosteroid/app.conf'
 ```
 
 ## Использование
 
+1. На телефоне убедитесь, что включён туннель `xreal-xbulk` («Internet via Tunnel»).
+2. Откройте приложение **XREAL Boosteroid** на телефоне → войдите в аккаунт Boosteroid (1 клик через браузер или Email/пароль) → выберите игру и настройки (1080p / 60 fps).
+3. В лаунчере очков откройте **Boosteroid** — очки автоматически заберут токены и выбранную игру с телефона, запустят сессию Boosteroid 1080p60 на очках и подключат геймпад с телефона.
+
+### CLI на очках (для отладки и автономного запуска)
+
 ```sh
-# 1. Вход через браузер / QR-ссылку (откройте ссылку на телефоне или ПК)
-xreal-boosteroid login
-
-# Или вход по email и паролю
-xreal-boosteroid login-pass EMAIL PASSWORD
-
-# 2. Список ваших игр (выводит APP_ID и название)
-xreal-boosteroid games
-xreal-boosteroid search "Cyberpunk"
-
-# 3. Запуск игры на очках (1080p 60 fps H.264)
-xreal-boosteroid play APP_ID 1080p 60
-
-# Повторный запуск последней игры (используется в device/app.conf лаунчера)
-xreal-boosteroid last 1080p
-
-# Проверка тракта вывода без сети
-xreal-boosteroid replay < video.h264
+xreal-boosteroid companion [PHONE_IP]   # синхронизация с телефоном + запуск выбранной игры (используется в app.conf)
+xreal-boosteroid sync [PHONE_IP]        # только забрать токены с телефона
+xreal-boosteroid login                  # вход через QR-ссылку прямо из консоли
+xreal-boosteroid games                  # список игр в библиотеке
+xreal-boosteroid search "Cyberpunk"     # поиск по каталогу
+xreal-boosteroid play APP_ID 1080p 60   # запуск конкретной игры
+xreal-boosteroid replay < video.h264    # локальный тест вывода видео без сети
 ```
-
-### UDP-мост геймпада (`XPAD`, порт `27195`)
-
-Любой хост/телефон с Bluetooth-геймпадом может слать состояние на очки по UDP (little-endian, 21 байт):
-
-| Смещение | Тип | Поле |
-|---:|---|---|
-| 0..3 | `char[4]` | `"XPAD"` |
-| 4..7 | `u32` | битовая маска кнопок (`0=A, 1=B, 2=X, 3=Y, 4=L1, 5=R1, 6=Select, 7=Start, 8=L3, 9=R3, 10=L2, 11=R2, 16=Guide`) |
-| 8..19 | `6 × i16` | `lx, ly, rx, ry` (`-32767..32767`), `l2, r2` (`-32767..32767`) |
-| 20 | `u8` | D-pad hat (`1=Up, 2=Right, 4=Down, 8=Left`) |
 
 ## Сборка
 
 ```sh
-./fetch-deps.sh   # Alpine 3.22 aarch64 mbedTLS (с проверкой SHA-256)
-./build.sh        # dist/xreal-boosteroid (static aarch64-linux-musl)
+./fetch-deps.sh       # Alpine 3.22 aarch64 mbedTLS (с проверкой SHA-256)
+./build.sh            # dist/xreal-boosteroid (static aarch64-linux-musl)
+./android/build-apk.sh # dist/xreal-boosteroid-phone.apk (нужен Android SDK 35 + JDK 17)
 ```
 
-В GitHub Actions (`.github/workflows/build.yml`) дополнительно собирается статический fixed-point `libopus 1.5.2` под `cortex-a53` и прогоняются модульные тесты (`tests/test_core.c`).
+В GitHub Actions (`.github/workflows/build.yml`) параллельно собираются оба артефакта: статический `xreal-boosteroid` с fixed-point `libopus 1.5.2` (плюс модульные тесты `tests/test_core.c`) и `xreal-boosteroid-phone.apk`.

@@ -1,5 +1,6 @@
 .deps/
 dist/
+android/build/
 *.o
 *.a
 .DS_Store

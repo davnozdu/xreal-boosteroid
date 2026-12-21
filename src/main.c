@@ -5,6 +5,7 @@
 #include "input.h"
 #include "json.h"
 #include "player.h"
+#include "tls.h"
 #include "ws.h"
 
 #include <arpa/inet.h>
@@ -25,6 +26,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define PHONE_CONTROL_PORT 27196
+#define PHONE_PAD_PORT 27195
+
 static volatile int g_stopping = 0;
 
 static void on_signal(int sig) {
@@ -38,6 +42,94 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+/* Reads phone IP from /tmp/xbulk.lan (e.g. "172.16.1.247/24") or falls back to USB direct IP. */
+static void detect_phone_ip(const char *explicit_ip, char *out, size_t cap) {
+    if (explicit_ip && *explicit_ip) {
+        strncpy(out, explicit_ip, cap - 1);
+        out[cap - 1] = '\0';
+        return;
+    }
+    const char *env = getenv("XREAL_PHONE_IP");
+    if (env && *env) {
+        strncpy(out, env, cap - 1);
+        out[cap - 1] = '\0';
+        return;
+    }
+    FILE *f = fopen("/tmp/xbulk.lan", "r");
+    if (f) {
+        char buf[64] = {0};
+        if (fgets(buf, sizeof(buf), f)) {
+            char *cut = strpbrk(buf, "/ \r\n");
+            if (cut) *cut = '\0';
+            if (buf[0]) {
+                strncpy(out, buf, cap - 1);
+                out[cap - 1] = '\0';
+                fclose(f);
+                return;
+            }
+        }
+        fclose(f);
+    }
+    strncpy(out, "169.254.1.10", cap - 1);
+    out[cap - 1] = '\0';
+}
+
+struct launch_cfg {
+    int app_id;
+    int width;
+    int height;
+    int fps;
+    int bitrate_kbps;
+    bool audio_on;
+};
+
+/* Fetches tokens and optional game launch config from the phone companion app on :27196. */
+static int sync_from_phone(struct bstr_api *api, const char *phone_ip, bool wait_for_game,
+                           struct launch_cfg *cfg) {
+    char base[128];
+    snprintf(base, sizeof(base), "http://%s:%d", phone_ip, PHONE_CONTROL_PORT);
+    fprintf(stderr, "[phone] Connecting to XREAL Boosteroid app at %s...\n", base);
+
+    uint64_t deadline = now_ms() + (wait_for_game ? 180000ULL : 10000ULL);
+    while (!g_stopping && now_ms() < deadline) {
+        struct http_response r;
+        if (http_request("GET", base, wait_for_game ? "/launch" : "/sync",
+                         NULL, NULL, true, 4000, &r) == 0) {
+            if (r.status == 200 && r.body) {
+                char acc[1024] = {0};
+                if (json_get_string(r.body, "access_token", acc, sizeof(acc))) {
+                    strncpy(api->store.access_token, acc, sizeof(api->store.access_token) - 1);
+                    (void)json_get_string(r.body, "refresh_token", api->store.refresh_token, sizeof(api->store.refresh_token));
+                    (void)json_get_string(r.body, "user_data", api->store.user_data, sizeof(api->store.user_data));
+                    (void)json_get_string(r.body, "device_id", api->store.device_id, sizeof(api->store.device_id));
+                    (void)json_get_string(r.body, "user_id", api->store.user_id, sizeof(api->store.user_id));
+                    (void)json_get_string(r.body, "email", api->store.email, sizeof(api->store.email));
+                    (void)api_save_session(api);
+                    fprintf(stderr, "[phone] Auth synced (%s)\n",
+                            api->store.email[0] ? api->store.email : "token ok");
+                }
+                if (cfg) {
+                    int64_t v = 0;
+                    if (json_get_int(r.body, "app_id", &v) && v > 0) cfg->app_id = (int)v;
+                    if (json_get_int(r.body, "width", &v) && v > 0) cfg->width = (int)v;
+                    if (json_get_int(r.body, "height", &v) && v > 0) cfg->height = (int)v;
+                    if (json_get_int(r.body, "fps", &v) && v > 0) cfg->fps = (int)v;
+                    if (json_get_int(r.body, "bitrate", &v) && v >= 0) cfg->bitrate_kbps = (int)v;
+                    if (json_get_int(r.body, "audio", &v)) cfg->audio_on = (v != 0);
+                }
+                http_response_free(&r);
+                if (!wait_for_game || (cfg && cfg->app_id > 0 && api->store.access_token[0])) {
+                    return 0;
+                }
+            } else {
+                http_response_free(&r);
+            }
+        }
+        usleep(500000);
+    }
+    return -1;
+}
+
 struct stream_ctx {
     struct ws_client ws;
     struct fec_ctx fec;
@@ -48,7 +140,6 @@ struct stream_ctx {
 
     int width, height, fps, bitrate_kbps;
     bool audio_enabled;
-    int pad_port;
 
     int video_sock;
     int audio_sock;
@@ -146,7 +237,6 @@ static void handle_video_au(struct stream_ctx *s, const uint8_t *au, size_t len)
         }
     }
 
-    /* Drop dependent P-frames if MiniPlay's Unix socket backs up (keeps 1080p60 low-latency). */
     int pending = 0;
     if (ioctl(s->player.video, TIOCOUTQ, &pending) == 0 && pending > 0) s->queued++;
     else s->queued = 0;
@@ -302,7 +392,7 @@ static void handle_ws_msg(struct stream_ctx *s, const char *msg) {
 }
 
 static int run_play(struct bstr_api *api, int app_id, int width, int height, int fps,
-                    int bitrate_kbps, bool audio_on, int pad_port) {
+                    int bitrate_kbps, bool audio_on, int pad_port, const char *phone_ip) {
     struct bstr_stream_info info;
     if (api_start_session(api, app_id, &g_stopping, &info) != 0) return 1;
 
@@ -315,14 +405,13 @@ static int run_play(struct bstr_api *api, int app_id, int width, int height, int
     s.fps = fps;
     s.bitrate_kbps = bitrate_kbps;
     s.audio_enabled = audio_on;
-    s.pad_port = pad_port;
     atomic_store(&s.controller_id, -1);
 
     player_configure_env();
     fec_init(&s.fec);
     annexb_init(&s.annexb);
     audio_init(&s.audio, audio_on);
-    input_init(&s.input, pad_port);
+    input_init(&s.input, pad_port, phone_ip);
 
     char path[1536];
     snprintf(path, sizeof(path),
@@ -394,18 +483,16 @@ static int run_play(struct bstr_api *api, int app_id, int width, int height, int
 static void usage(FILE *out) {
     fputs("xreal-boosteroid - Native ultra-light Boosteroid client for XREAL One Pro\n"
           "Usage:\n"
-          "  xreal-boosteroid login                         QR / browser login\n"
+          "  xreal-boosteroid companion [PHONE_IP]          Sync login+game from phone app & play\n"
+          "  xreal-boosteroid sync [PHONE_IP]               Sync Boosteroid tokens from phone app\n"
+          "  xreal-boosteroid login                         QR / browser login from CLI\n"
           "  xreal-boosteroid login-pass EMAIL PASSWORD     Email/password login\n"
           "  xreal-boosteroid token ACCESS [REFRESH]        Save token directly\n"
           "  xreal-boosteroid games                         List installed games\n"
           "  xreal-boosteroid search QUERY                  Search Boostore catalog\n"
           "  xreal-boosteroid play APP_ID [1080p|720p] [60|30] [--no-audio] [--bitrate KBPS]\n"
           "  xreal-boosteroid last [1080p|720p]             Launch last played game\n"
-          "  xreal-boosteroid replay < video.h264           Test H.264 MiniPlay path\n"
-          "Env:\n"
-          "  XREAL_BOOSTEROID_STATE  State dir (default /usrdata/opt/var/boosteroid)\n"
-          "  XREAL_PAD_PORT          UDP gamepad bridge port (default 27195, 0=off)\n"
-          "  XREAL_TLS_INSECURE=1    Disable TLS cert check (diagnostics only)\n",
+          "  xreal-boosteroid replay < video.h264           Test H.264 MiniPlay path\n",
           out);
 }
 
@@ -424,14 +511,38 @@ int main(int argc, char **argv) {
     const char *state_dir = getenv("XREAL_BOOSTEROID_STATE");
     const char *base_url = getenv("XREAL_BOOSTEROID_URL");
     bool insecure = getenv("XREAL_TLS_INSECURE") && getenv("XREAL_TLS_INSECURE")[0] == '1';
-    int pad_port = 27195;
+    int pad_port = PHONE_PAD_PORT;
     const char *env_pad = getenv("XREAL_PAD_PORT");
     if (env_pad && *env_pad) pad_port = atoi(env_pad);
+
+    char phone_ip[64];
+    detect_phone_ip(NULL, phone_ip, sizeof(phone_ip));
 
     struct bstr_api api;
     api_init(&api, base_url, state_dir, insecure);
     (void)api_load_session(&api);
 
+    if (strcmp(argv[1], "sync") == 0) {
+        if (argc >= 3) detect_phone_ip(argv[2], phone_ip, sizeof(phone_ip));
+        return sync_from_phone(&api, phone_ip, false, NULL) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "companion") == 0) {
+        if (argc >= 3) detect_phone_ip(argv[2], phone_ip, sizeof(phone_ip));
+        struct launch_cfg cfg = {.app_id = api.store.last_app_id, .width = 1920, .height = 1080,
+                                 .fps = 60, .bitrate_kbps = 0, .audio_on = true};
+        if (sync_from_phone(&api, phone_ip, true, &cfg) != 0) {
+            if (api.store.access_token[0] && api.store.last_app_id > 0) {
+                fprintf(stderr, "[phone] Phone app not responding; launching last game %d\n",
+                        api.store.last_app_id);
+                cfg.app_id = api.store.last_app_id;
+            } else {
+                fputs("[phone] Open XREAL Boosteroid on your phone, log in and pick a game.\n", stderr);
+                return 1;
+            }
+        }
+        return run_play(&api, cfg.app_id, cfg.width, cfg.height, cfg.fps,
+                        cfg.bitrate_kbps, cfg.audio_on, pad_port, phone_ip);
+    }
     if (strcmp(argv[1], "login") == 0) {
         return api_login_qr(&api, &g_stopping);
     }
@@ -474,7 +585,7 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--no-audio") == 0) { audio_on = false; }
             else if (strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) { bitrate = atoi(argv[++i]); }
         }
-        return run_play(&api, app_id, width, height, fps, bitrate, audio_on, pad_port);
+        return run_play(&api, app_id, width, height, fps, bitrate, audio_on, pad_port, phone_ip);
     }
 
     usage(stderr);
