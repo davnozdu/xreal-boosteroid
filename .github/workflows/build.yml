@@ -58,7 +58,9 @@ jobs:
           ./build.sh
           file dist/xreal-boosteroid
           cp device/app.conf dist/app.conf
-          (cd dist && sha256sum xreal-boosteroid app.conf > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          case "$GITHUB_REF" in refs/tags/*) v=$GITHUB_REF_NAME ;; *) v=dev-$(git rev-parse --short HEAD) ;; esac
+          sh xpkg/make.sh "$v" "$PWD/dist/xreal-boosteroid.tar.gz"
+          (cd dist && sha256sum xreal-boosteroid.tar.gz xreal-boosteroid app.conf > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -85,7 +87,16 @@ jobs:
           fi
 
       - name: Build Android companion APK
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: |
+          # The key must stay the same, or an update does not install over the previous version.
+          mkdir -p android/build
+          [ -z "$KEYSTORE_B64" ] || echo "$KEYSTORE_B64" | base64 -d > android/build/debug.keystore
+          case "$GITHUB_REF" in
+            refs/tags/*) [ -n "$KEYSTORE_B64" ] || { echo "no KEYSTORE_B64 secret"; exit 1; }
+                         export APK_VERSION="${GITHUB_REF_NAME#v}" ;;
+          esac
           chmod +x android/build-apk.sh
           ./android/build-apk.sh
           (cd dist && sha256sum xreal-boosteroid-phone.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
@@ -108,11 +119,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          cat artifacts/xreal-boosteroid-android/SHA256SUMS-android.txt >> artifacts/xreal-boosteroid-arm64/SHA256SUMS.txt
           gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            artifacts/xreal-boosteroid-arm64/xreal-boosteroid.tar.gz \
             artifacts/xreal-boosteroid-arm64/xreal-boosteroid \
             artifacts/xreal-boosteroid-arm64/app.conf \
             artifacts/xreal-boosteroid-android/xreal-boosteroid-phone.apk \
             artifacts/xreal-boosteroid-arm64/SHA256SUMS.txt \
-            artifacts/xreal-boosteroid-android/SHA256SUMS-android.txt \
-            --title "xreal-boosteroid $TAG" \
-            --notes "Static ARM64 musl Boosteroid client for XREAL One Pro (1080p60 hardware H.264 + Opus audio) + Android companion APK."
+            --title "$TAG (beta)" \
+            --notes "**Beta.** Облачные игры Boosteroid на очках XREAL One Pro (1080p60, звук Opus). Ставится установщиком [xreal-installer](https://github.com/davnozdu/xreal-installer): \`--with boosteroid\`. На телефон нужен xreal-boosteroid-phone.apk: вход в аккаунт, выбор игры, геймпад. Если стоит прежняя сборка APK с другой подписью, один раз удалите её."

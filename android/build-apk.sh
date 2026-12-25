@@ -8,12 +8,17 @@ API="${ANDROID_COMPILE_API:-35}"
 BT="$SDK/build-tools/${API}.0.0"
 PLATFORM="$SDK/platforms/android-${API}/android.jar"
 
+# 1.2.3 -> name 1.2.3, code 10203
+VERSION="${APK_VERSION:-1.0.0}"
+CODE=$(echo "$VERSION" | awk -F '[.-]' '{ print $1 * 10000 + $2 * 100 + $3 }')
+
 mkdir -p build/classes build/dex build/gen ../dist
 
 "$BT/aapt2" link \
     -o build/unaligned.apk \
     -I "$PLATFORM" \
     --manifest AndroidManifest.xml \
+    --replace-version --version-name "$VERSION" --version-code "$CODE" \
     --java build/gen
 
 javac -source 11 -target 11 -Xlint:all \
